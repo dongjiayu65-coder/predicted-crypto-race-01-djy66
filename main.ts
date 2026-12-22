@@ -104,26 +104,39 @@ function note(s: BotState, msg: string): void {
 }
 
 async function venue(path: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(VENUE + path, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${API_KEY}`,
-      "Content-Type": "application/json",
-      "User-Agent": "djy66-momentum-scalper/1.0",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await res.text();
-  let body: any = null;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    body = { raw: text };
+  // Retries are safe: GETs are reads, and order POSTs carry a deterministic
+  // client_order_id the venue deduplicates.
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(VENUE + path, {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${API_KEY}`,
+          "Content-Type": "application/json",
+          "User-Agent": "djy66-momentum-scalper/1.0",
+          ...(init?.headers ?? {}),
+        },
+      });
+      const text = await res.text();
+      let body: any = null;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = { raw: text };
+      }
+      if (res.ok) return body;
+      if (res.status < 500 && res.status !== 429) {
+        throw new Error(`venue ${path} -> ${res.status} ${JSON.stringify(body).slice(0, 300)}`);
+      }
+      lastError = new Error(`venue ${path} -> ${res.status}`);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("venue ")) throw err;
+      lastError = err;
+    }
+    await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
   }
-  if (!res.ok) {
-    throw new Error(`venue ${path} -> ${res.status} ${JSON.stringify(body).slice(0, 300)}`);
-  }
-  return body;
+  throw lastError instanceof Error ? lastError : new Error(`venue ${path} failed`);
 }
 
 function ema(values: number[], period: number): number {
@@ -142,10 +155,17 @@ interface MarketView {
 }
 
 async function marketView(cfg: (typeof SYMBOLS)[number]): Promise<MarketView> {
-  const res = await fetch(`${KRAKEN}/OHLC?pair=${cfg.kraken}&interval=5`, {
-    headers: { "User-Agent": "djy66-momentum-scalper/1.0" },
-  });
-  const body: any = await res.json();
+  let body: any = null;
+  for (let attempt = 0; attempt < 4 && !body?.result; attempt++) {
+    try {
+      const res = await fetch(`${KRAKEN}/OHLC?pair=${cfg.kraken}&interval=5`, {
+        headers: { "User-Agent": "djy66-momentum-scalper/1.0" },
+      });
+      body = await res.json();
+    } catch {
+      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+    }
+  }
   const key = Object.keys(body.result ?? {}).find((k) => k !== "last");
   if (!key) throw new Error(`kraken OHLC empty for ${cfg.kraken}`);
   const candles: any[] = body.result[key];
